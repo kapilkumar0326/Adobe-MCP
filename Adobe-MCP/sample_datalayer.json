@@ -1,0 +1,13 @@
+{
+  "digitalData": {
+    "page": {
+      "pageName": "Home",
+      "pageURL": "https://www.test.com",
+      "siteName": "Sentinel"
+    },
+    "user": {
+      "loginStatus": true,
+      "customerId": "12345"
+    }
+  }
+}
