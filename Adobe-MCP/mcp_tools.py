@@ -200,7 +200,9 @@ def add_rule_event(
 
     category_name,
 
-    event_name
+    event_name,
+
+    settings=None
 
 ):
 
@@ -269,10 +271,38 @@ def add_rule_event(
             event_name
             ),
 
+        settings=settings,
+
         order=50
 
     )
- 
+
+def find_extension_component(
+    property_name,
+    extension_name,
+    component_type,
+    component_name
+):
+    """Find an event, condition or action of an installed extension by name or display name."""
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    wanted = component_name.strip().lower()
+    components = launch.get_extension_components(
+        property_id,
+        extension_name,
+        component_type
+    )
+    for component in components:
+        if wanted in (
+            (component.get("name") or "").strip().lower(),
+            (component.get("displayName") or "").strip().lower()
+        ):
+            return component
+    raise ValueError(
+        f"{component_type[:-1].capitalize()} '{component_name}' "
+        f"not found in extension '{extension_name}'."
+    )
+
 def format_event_component_name(extension_name, event_name):
    words = event_name.replace("-", " ").replace("_", " ").split()
    formatted_words = [
@@ -293,6 +323,14 @@ def get_data_element(property_name, data_element_name):
    launch = LaunchAPI()
    property_info = launch.get_property_by_name(property_name)
    return launch.get_data_element_by_name(
+       property_info["id"],
+       data_element_name
+   )
+
+def delete_data_element(property_name, data_element_name):
+   launch = LaunchAPI()
+   property_info = launch.get_property_by_name(property_name)
+   return launch.delete_data_element(
        property_info["id"],
        data_element_name
    )
@@ -551,3 +589,182 @@ def create_single_data_element(
             "status": "failed",
             "error": str(ex)
         }
+
+
+def list_rule_component_options(property_name, extension_name):
+
+    launch = LaunchAPI()
+
+    property_info = launch.get_property_by_name(property_name)
+    property_id = property_info["id"]
+
+    return {
+        "extension": extension_name,
+
+        "events": launch.get_extension_components(
+            property_id,
+            extension_name,
+            "events"
+        ),
+
+        "conditions": launch.get_extension_components(
+            property_id,
+            extension_name,
+            "conditions"
+        ),
+
+        "actions": launch.get_extension_components(
+            property_id,
+            extension_name,
+            "actions"
+        )
+    }
+
+def add_rule_condition(
+    property_name,
+    rule_name,
+    extension_name,
+    condition_name,
+    settings=None,
+    negate=False
+):
+
+    launch = LaunchAPI()
+
+    property_info = launch.get_property_by_name(property_name)
+    property_id = property_info["id"]
+
+    rule_info = get_rule(property_name, rule_name)
+
+    extension = launch.get_extension_by_name(
+        property_id,
+        extension_name
+    )
+
+    condition = find_extension_component(
+        property_name,
+        extension_name,
+        "conditions",
+        condition_name
+    )
+
+    return launch.add_rule_component(
+        property_id=property_id,
+        rule_id=rule_info["id"],
+        extension_id=extension["id"],
+        delegate_descriptor_id=condition["id"],
+        name=condition_name,
+        settings=settings or {},
+        order=100,
+        negate=negate
+    )
+
+def add_rule_action(
+    property_name,
+    rule_name,
+    extension_name,
+    action_name,
+    settings
+):
+
+    launch = LaunchAPI()
+
+    property_info = launch.get_property_by_name(property_name)
+    property_id = property_info["id"]
+
+    rule_info = get_rule(property_name, rule_name)
+
+    extension = launch.get_extension_by_name(
+        property_id,
+        extension_name
+    )
+
+    action = find_extension_component(
+        property_name,
+        extension_name,
+        "actions",
+        action_name
+    )
+
+    return launch.add_rule_component(
+        property_id=property_id,
+        rule_id=rule_info["id"],
+        extension_id=extension["id"],
+        delegate_descriptor_id=action["id"],
+        name=action_name,
+        settings=settings,
+        order=100
+    )
+
+def remove_rule_component(
+    property_name,
+    rule_name,
+    component_name=None,
+    component_id=None,
+    settings_contains=None
+):
+    """
+    Remove one event, condition or action from a rule.
+
+    Identify it by component_id, or by component_name (component name or
+    delegate descriptor id, e.g. "value-comparison") optionally narrowed with
+    settings_contains (text that must appear in the component's settings).
+    Refuses to act if the match is not exactly one component.
+    """
+    if not component_id and not component_name:
+        raise ValueError("Provide component_id or component_name.")
+
+    components = verify_rule_components(property_name, rule_name)["components"]
+
+    def matches(c):
+        if component_id:
+            return c["id"] == component_id
+        wanted = component_name.strip().lower()
+        if wanted not in (
+            (c.get("name") or "").lower(),
+            (c.get("delegate_descriptor_id") or "").lower(),
+            (c.get("delegate_descriptor_id") or "").lower().split("::")[-1]
+        ):
+            return False
+        if settings_contains and settings_contains not in (c.get("settings") or ""):
+            return False
+        return True
+
+    found = [c for c in components if matches(c)]
+
+    if len(found) != 1:
+        raise ValueError(
+            f"Expected exactly one matching component in rule '{rule_name}', "
+            f"found {len(found)}. Use component_id or settings_contains to narrow it."
+        )
+
+    target = found[0]
+    LaunchAPI().delete_rule_component(target["id"])
+
+    return {
+        "message": f"Removed component '{target['name']}' from rule '{rule_name}'.",
+        "removed_component_id": target["id"],
+        "removed_settings": target.get("settings")
+    }
+
+def verify_rule_components(property_name, rule_name):
+
+    launch = LaunchAPI()
+
+    property_info = launch.get_property_by_name(property_name)
+
+    rule_info = launch.get_rule_by_name(
+        property_info["id"],
+        rule_name
+    )
+
+    components = launch.get_rule_components(
+        rule_info["id"]
+    )
+
+    return {
+        "rule_name": rule_name,
+        "rule_id": rule_info["id"],
+        "component_count": len(components),
+        "components": components
+    }

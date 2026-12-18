@@ -183,4 +183,8 @@ class AdobeClient:
 
         response.raise_for_status()
 
+        # Successful DELETE calls return 204 with an empty body.
+        if not response.content:
+            return {}
+
         return response.json()

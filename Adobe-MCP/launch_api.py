@@ -123,8 +123,8 @@ class LaunchAPI:
             for prop in response.get("data", []):
                 attributes = prop.get("attributes", {})
                 if (
-                    attributes.get("name", "").lower()
-                    == property_name.lower()
+                    " ".join(attributes.get("name", "").split()).lower()
+                    == " ".join(property_name.split()).lower()
                 ):
                     return {
                         "id": prop["id"],
@@ -410,6 +410,26 @@ class LaunchAPI:
 
         return data_elements
     
+    def delete_data_element(self, property_id, data_element_name):
+        """Delete a data element by name (case/whitespace-insensitive).
+
+        Raises if no data element matches. Returns the deleted id/name.
+        """
+        target = " ".join(data_element_name.split()).lower()
+        matches = [
+            de for de in self.get_data_elements(property_id)
+            if " ".join((de.get("name") or "").split()).lower() == target
+        ]
+        if not matches:
+            raise Exception(f"Data element '{data_element_name}' not found.")
+        if len(matches) > 1:
+            raise Exception(
+                f"Multiple data elements match '{data_element_name}'."
+            )
+        de = matches[0]
+        self.client.delete(f"https://reactor.adobe.io/data_elements/{de['id']}")
+        return {"deleted": True, "id": de["id"], "name": de["name"]}
+
     def get_data_element_by_name(self, property_id, data_element_name):
 
         url = (
@@ -566,17 +586,45 @@ class LaunchAPI:
         print("URL:", url)
         print("PAYLOAD:", json.dumps(payload, indent=2))
         return self.client.patch(url, payload)
+    
+    def add_rule_component(
+        self,
+        property_id,
+        rule_id,
+        extension_id,
+        delegate_descriptor_id,
+        name=None,
+        settings=None,
+        order=0,
+        negate=False
+    ):
+        url = (
+            f"https://reactor.adobe.io/properties/"
+            f"{property_id}/rule_components"
+        )
 
-    def add_rule_component(self, property_id, rule_id, extension_id, delegate_descriptor_id, name=None, settings="{}", order=0):
-        url = f"https://reactor.adobe.io/properties/{property_id}/rule_components"
+        if settings is None:
+            settings = {}
+
+        if isinstance(settings, str):
+            # Confirm that settings contains valid JSON.
+            json.loads(settings)
+            settings_json = settings
+        else:
+            settings_json = json.dumps(
+                settings,
+                separators=(",", ":")
+            )
+
         payload = {
             "data": {
                 "type": "rule_components",
                 "attributes": {
                     "delegate_descriptor_id": delegate_descriptor_id,
                     "name": name,
-                    "settings": settings,
-                    "order": order
+                    "settings": settings_json,
+                    "order": order,
+                    "negate": negate
                 },
                 "relationships": {
                     "extension": {
@@ -596,8 +644,21 @@ class LaunchAPI:
                 }
             }
         }
+
+        print(
+            "Creating Adobe rule component:",
+            json.dumps(payload, indent=2),
+            file=sys.stderr
+        )
+
         return self.client.post(url, payload)
- 
+
+    def delete_rule_component(self, component_id):
+        """Delete a rule component (event, condition or action) by its ID."""
+        return self.client.delete(
+            f"https://reactor.adobe.io/rule_components/{component_id}"
+        )
+
     def get_properties(self):
         # Get company
         company = self.client.get(
@@ -703,6 +764,77 @@ class LaunchAPI:
         raise ValueError(
             f"Extension '{extension_name}' not found in this property."
         )
+
+    
+    def get_extension_components(
+        self,
+        property_id,
+        extension_name,
+        component_type
+    ):
+        """
+        Retrieve events, conditions or actions from an installed extension.
+        """
+
+        if component_type not in ("events", "conditions", "actions"):
+            raise ValueError(
+                "component_type must be events, conditions or actions"
+            )
+
+        extension = self.get_extension_by_name(
+            property_id,
+            extension_name
+        )
+
+        package_id = extension.get("extension_package_id")
+
+        if not package_id:
+            raise ValueError("Extension package ID not found.")
+
+        url = (
+            f"https://reactor.adobe.io/"
+            f"extension_packages/{package_id}"
+        )
+
+        response = self.client.get(url)
+        attributes = response.get("data", {}).get("attributes", {})
+
+        return attributes.get(component_type, [])
+
+
+    def get_rule_components(self, rule_id):
+        """
+        Retrieve all components attached to an Adobe Launch rule.
+        """
+
+        url = (
+            f"https://reactor.adobe.io/rules/"
+            f"{rule_id}/rule_components"
+        )
+
+        components = []
+
+        while url:
+            response = self.client.get(url)
+
+            for item in response.get("data", []):
+                attributes = item.get("attributes", {})
+
+                components.append({
+                    "id": item.get("id"),
+                    "name": attributes.get("name"),
+                    "delegate_descriptor_id": attributes.get(
+                        "delegate_descriptor_id"
+                    ),
+                    "settings": attributes.get("settings"),
+                    "order": attributes.get("order"),
+                    "negate": attributes.get("negate")
+                })
+
+            url = response.get("links", {}).get("next")
+
+        return components
+
 
     def get_event_by_name(self, property_id, extension_id, event_name):
 
