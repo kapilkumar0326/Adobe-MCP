@@ -1,4 +1,4 @@
-from fastmcp import FastMCP
+from fastmcp import FastMCP, Context
 
 from mcp_tools import (
     get_report_suites,
@@ -23,6 +23,18 @@ from mcp_tools import (
     add_rule_action,
     verify_rule_components,
     remove_rule_component,
+    suggest_rule_options,
+    guided_create_rule,
+    create_rule_with_suggestions,
+    add_rule_event_with_suggestions,
+    add_rule_condition_with_suggestions,
+    add_rule_action_with_suggestions,
+    datalayer_push_options,
+    add_datalayer_push_event_with_suggestions,
+    get_libraries,
+    create_library_with_suggestions,
+    add_rule_to_library_with_suggestions,
+    build_library,
 )
 
 mcp = FastMCP("Adobe Launch MCP")
@@ -133,39 +145,30 @@ def launch_rule(
 
 
 @mcp.tool(
-   name="create_launch_rule",
-   description="Create a new Adobe Launch rule. If no rule name is provided, a default sequential name is generated."
+    name="create_launch_rule",
+    description="Create a new Adobe Launch rule. Shows the user a suggestion list of rule names (or a custom name) and creates the rule only after they choose. Skips the list only if name is given."
 )
-def create_launch_rule(
-   property_name: str,
-   name: str | None = None
-):
-   return create_rule(
-       property_name,
-       name
-   )
+async def create_launch_rule(ctx: Context, property_name: str, name: str | None = None):
+    return await create_rule_with_suggestions(ctx, property_name, name)
 
 
 @mcp.tool(
-   name="add_rule_event",
-   description="Add an event to an existing Adobe Launch rule using the selected extension, category, and event."
+    name="add_rule_event",
+    description="Add an event to a rule. If event_name (or rule_name) is omitted, shows the user a dropdown of available events and adds the one they choose. Default component name: '<Extension> - <Event>'."
 )
-def add_rule_event_tool(
-   property_name: str,
-   rule_name: str,
-   extension_name: str,
-   category_name: str,
-   event_name: str,
-   settings: dict | None = None
+async def add_rule_event_tool(
+    ctx: Context,
+    property_name: str,
+    rule_name: str | None = None,
+    extension_name: str | None = None,
+    category_name: str | None = None,
+    event_name: str | None = None,
+    settings: dict | None = None
 ):
-   return add_rule_event(
-       property_name,
-       rule_name,
-       extension_name,
-       category_name,
-       event_name,
-       settings
-   )
+    return await add_rule_event_with_suggestions(
+        ctx, property_name, rule_name, extension_name, category_name, event_name, settings
+    )
+
 
 @mcp.tool(
     name="launch_data_elements",
@@ -259,43 +262,36 @@ def list_rule_component_options_tool(
 
 @mcp.tool(
     name="add_rule_condition",
-    description="Add a condition component to an existing Adobe Launch rule."
+    description="Add a condition to a rule. If condition_name (or rule_name) is omitted, shows the user a dropdown of available conditions and adds the one they choose."
 )
-def add_rule_condition_tool(
+async def add_rule_condition_tool(
+    ctx: Context,
     property_name: str,
-    rule_name: str,
-    extension_name: str,
-    condition_name: str,
-    settings: dict = {},
+    rule_name: str | None = None,
+    extension_name: str | None = None,
+    condition_name: str | None = None,
+    settings: dict | None = None,
     negate: bool = False
 ):
-    return add_rule_condition(
-        property_name,
-        rule_name,
-        extension_name,
-        condition_name,
-        settings,
-        negate
+    return await add_rule_condition_with_suggestions(
+        ctx, property_name, rule_name, extension_name, condition_name, settings, negate
     )
 
 
 @mcp.tool(
     name="add_rule_action",
-    description="Add an action component, such as Adobe Web SDK Send Event, to an existing Adobe Launch rule."
+    description="Add an action to a rule. If action_name (or rule_name) is omitted, shows the user a dropdown of available actions (e.g. Web SDK Send event) and adds the one they choose."
 )
-def add_rule_action_tool(
+async def add_rule_action_tool(
+    ctx: Context,
     property_name: str,
-    rule_name: str,
-    extension_name: str,
-    action_name: str,
-    settings: dict
+    rule_name: str | None = None,
+    extension_name: str | None = None,
+    action_name: str | None = None,
+    settings: dict | None = None
 ):
-    return add_rule_action(
-        property_name,
-        rule_name,
-        extension_name,
-        action_name,
-        settings
+    return await add_rule_action_with_suggestions(
+        ctx, property_name, rule_name, extension_name, action_name, settings
     )
 
 
@@ -331,6 +327,104 @@ def verify_rule_components_tool(
         property_name,
         rule_name
     )
+
+
+@mcp.tool(
+    name="suggest_rule_options",
+    description="Before creating a rule, call this to get the choices for the user: the default rule name, and dropdown-style lists of available events, conditions and actions. Present them to the user and let them choose; do not guess the event, condition or action."
+)
+def suggest_rule_options_tool(
+    property_name: str,
+    event_extension: str = "Core",
+    condition_extension: str = "Core",
+    action_extension: str = "Adobe Experience Platform Web SDK"
+):
+    return suggest_rule_options(
+        property_name,
+        event_extension,
+        condition_extension,
+        action_extension
+    )
+
+
+@mcp.tool(
+    name="guided_create_rule",
+    description="Create an Adobe Launch rule interactively: the user picks the event, condition and action from dropdown lists. Rule and event names default automatically."
+)
+async def guided_create_rule_tool(
+    ctx: Context,
+    property_name: str,
+    rule_name: str | None = None,
+    action_settings: dict | None = None
+):
+    return await guided_create_rule(
+        ctx,
+        property_name,
+        rule_name,
+        action_settings
+    )
+
+
+@mcp.tool(
+    name="datalayer_push_options",
+    description="List every way to listen to adobeDataLayer.push in Adobe Launch (Data Pushed event): method (allData, allEvents, specificEvent) x scope (all, future, past)."
+)
+def datalayer_push_options_tool():
+    return datalayer_push_options()
+
+
+@mcp.tool(
+    name="add_datalayer_push_event",
+    description="Add the Adobe Client Data Layer 'Data Pushed' event (adobeDataLayer.push listener) to a rule. Any omitted rule, method, scope or event key is asked from the user with a dropdown/prompt before anything is created."
+)
+async def add_datalayer_push_event_tool(
+    ctx: Context,
+    property_name: str,
+    rule_name: str | None = None,
+    method: str | None = None,
+    scope: str | None = None,
+    event_key: str | None = None
+):
+    return await add_datalayer_push_event_with_suggestions(
+        ctx, property_name, rule_name, method, scope, event_key
+    )
+
+
+@mcp.tool(
+    name="launch_libraries",
+    description="List the libraries of an Adobe Launch property."
+)
+def launch_libraries(property_name: str):
+    return get_libraries(property_name)
+
+
+@mcp.tool(
+    name="create_launch_library",
+    description="Create a new Adobe Launch library. Shows the user a suggestion list of library names (or a custom name) and creates the library only after they choose. Skips the list only if library_name is given."
+)
+async def create_launch_library(ctx: Context, property_name: str, library_name: str | None = None):
+    return await create_library_with_suggestions(ctx, property_name, library_name)
+
+
+@mcp.tool(
+    name="add_rule_to_library",
+    description="Add a rule to an Adobe Launch library. Any omitted library or rule is chosen by the user from a dropdown first."
+)
+async def add_rule_to_library_tool(
+    ctx: Context,
+    property_name: str,
+    library_name: str | None = None,
+    rule_name: str | None = None
+):
+    return await add_rule_to_library_with_suggestions(ctx, property_name, library_name, rule_name)
+
+
+@mcp.tool(
+    name="build_launch_library",
+    description="Build an Adobe Launch library (adds the extensions its rules need, then builds). The library must already have a development environment assigned."
+)
+def build_launch_library(property_name: str, library_name: str):
+    return build_library(property_name, library_name)
 
 
 if __name__ == "__main__":

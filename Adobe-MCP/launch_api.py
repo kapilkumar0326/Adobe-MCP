@@ -571,6 +571,110 @@ class LaunchAPI:
         }
         return self.client.post(url, payload)
 
+    def get_libraries(self, property_id):
+        url = f"https://reactor.adobe.io/properties/{property_id}/libraries"
+        libraries = []
+        while url:
+            response = self.client.get(url)
+            for lib in response.get("data", []):
+                attr = lib.get("attributes", {})
+                libraries.append({
+                    "id": lib["id"],
+                    "name": attr.get("name"),
+                    "state": attr.get("state"),
+                    "published": attr.get("published"),
+                    "created_at": attr.get("created_at")
+                })
+            url = response.get("links", {}).get("next")
+        return libraries
+
+    def create_library(self, property_id, name):
+        url = f"https://reactor.adobe.io/properties/{property_id}/libraries"
+        payload = {
+            "data": {
+                "type": "libraries",
+                "attributes": {"name": name}
+            }
+        }
+        return self.client.post(url, payload)
+
+    def add_rules_to_library(self, library_id, rule_ids):
+        url = f"https://reactor.adobe.io/libraries/{library_id}/relationships/rules"
+        payload = {
+            "data": [
+                {"id": rid, "type": "rules", "meta": {"action": "revise"}}
+                for rid in rule_ids
+            ]
+        }
+        return self.client.post(url, payload)
+
+    def remove_rules_from_library(self, library_id, rule_ids):
+        import requests
+        response = requests.delete(
+            f"https://reactor.adobe.io/libraries/{library_id}/relationships/rules",
+            json={"data": [{"id": rid, "type": "rules"} for rid in rule_ids]},
+            headers=self.client.headers,
+            timeout=60
+        )
+        response.raise_for_status()
+
+    def get_library_rules(self, library_id):
+        url = f"https://reactor.adobe.io/libraries/{library_id}/rules"
+        out = []
+        while url:
+            response = self.client.get(url)
+            out += [
+                {"id": r["id"], "name": r.get("attributes", {}).get("name")}
+                for r in response.get("data", [])
+            ]
+            url = response.get("links", {}).get("next")
+        return out
+
+    def get_library_by_name(self, property_id, library_name):
+        for lib in self.get_libraries(property_id):
+            if (lib.get("name") or "").strip().lower() == library_name.strip().lower():
+                return lib
+        raise ValueError(f"Library '{library_name}' not found.")
+
+    def get_library_extension_names(self, library_id):
+        response = self.client.get(
+            f"https://reactor.adobe.io/libraries/{library_id}/extensions"
+        )
+        return {
+            (e.get("attributes", {}).get("name") or "").lower()
+            for e in response.get("data", [])
+        }
+
+    def add_extensions_to_library(self, library_id, extension_ids):
+        url = f"https://reactor.adobe.io/libraries/{library_id}/relationships/extensions"
+        payload = {"data": [
+            {"id": i, "type": "extensions", "meta": {"action": "revise"}}
+            for i in extension_ids
+        ]}
+        try:
+            return self.client.post(url, payload)
+        except ValueError:  # empty response body
+            return {}
+
+    def build_library(self, library_id, wait_seconds=120):
+        import time
+        base = "https://reactor.adobe.io"
+        response = self.client.post(
+            f"{base}/libraries/{library_id}/builds",
+            {"data": {"type": "builds", "attributes": {}}}
+        )
+        if "data" not in response:
+            raise RuntimeError(f"Build was not created: {response}")
+        build_id = response["data"]["id"]
+        status = response["data"]["attributes"].get("status")
+        deadline = time.time() + wait_seconds
+        while status not in ("succeeded", "failed") and time.time() < deadline:
+            time.sleep(4)
+            status = self.client.get(
+                f"{base}/builds/{build_id}"
+            )["data"]["attributes"]["status"]
+        return {"build_id": build_id, "status": status}
+
     def update_rule_component(self, component_id, name=None):
         url = f"https://reactor.adobe.io/rule_components/{component_id}"
         payload = {

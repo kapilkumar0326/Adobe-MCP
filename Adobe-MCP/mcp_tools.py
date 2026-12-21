@@ -691,7 +691,10 @@ def add_rule_action(
         rule_id=rule_info["id"],
         extension_id=extension["id"],
         delegate_descriptor_id=action["id"],
-        name=action_name,
+        name=(
+            f"{extension.get('display_name') or extension_name} - "
+            f"{action.get('displayName') or action_name}"
+        ),
         settings=settings,
         order=100
     )
@@ -768,3 +771,531 @@ def verify_rule_components(property_name, rule_name):
         "component_count": len(components),
         "components": components
     }
+
+
+# ---------------------------------------------------------------------------
+# Guided rule creation: suggestion menus for events, conditions and actions
+# ---------------------------------------------------------------------------
+
+DEFAULT_EVENT_EXTENSION = "Core"
+DEFAULT_CONDITION_EXTENSION = "Core"
+DEFAULT_ACTION_EXTENSION = "Adobe Experience Platform Web SDK"
+
+
+def _component_label(component):
+    return (component.get("displayName") or component.get("name") or "").strip()
+
+
+def _events_by_category(launch, property_id, extension_name):
+    """{category: [event names]} using the names add_rule_event resolves."""
+    extension = launch.get_extension_by_name(property_id, extension_name)
+    grouped = {}
+    for e in launch.get_events(property_id, extension["id"]):
+        if e.get("name"):
+            grouped.setdefault(e.get("category") or "Other", []).append(e["name"])
+    return {k: sorted(v) for k, v in sorted(grouped.items())}
+
+
+def suggest_rule_options(
+    property_name,
+    event_extension=DEFAULT_EVENT_EXTENSION,
+    condition_extension=DEFAULT_CONDITION_EXTENSION,
+    action_extension=DEFAULT_ACTION_EXTENSION
+):
+    """
+    Return the choices a user can pick from when building a rule, read live
+    from the installed extensions. Includes the default rule and event names.
+    """
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+
+    def menu(extension, kind):
+        items = launch.get_extension_components(property_id, extension, kind)
+        return sorted(
+            {_component_label(c) for c in items if _component_label(c)}
+        )
+
+    events_by_category = _events_by_category(launch, property_id, event_extension)
+    events = [n for names in events_by_category.values() for n in names]
+
+    return {
+        "default_rule_name": get_next_default_rule_name(property_name),
+        "event": {
+            "extension": event_extension,
+            "options": events,
+            "options_by_category": events_by_category,
+            "default_component_name_format": f"{event_extension} - <Event Name>",
+            "example_component_name": (
+                format_event_component_name(event_extension, events[0])
+                if events else None
+            )
+        },
+        "condition": {
+            "extension": condition_extension,
+            "options": menu(condition_extension, "conditions"),
+            "optional": True
+        },
+        "action": {
+            "extension": action_extension,
+            "options": menu(action_extension, "actions")
+        }
+    }
+
+
+async def guided_create_rule(
+    ctx,
+    property_name,
+    rule_name=None,
+    action_settings=None
+):
+    """
+    Create a rule by asking the user to pick the event, condition and action
+    from dropdown lists. The event component name defaults to
+    '<Extension> - <Event>'.
+    """
+    options = suggest_rule_options(property_name)
+
+    if not rule_name or not rule_name.strip():
+        default_name = options["default_rule_name"]
+        result = await ctx.elicit(
+            f"Rule name? (default: {default_name})",
+            response_type=str
+        )
+        if result.action != "accept":
+            return {"message": "Rule creation cancelled at the name step."}
+        rule_name = (result.data or "").strip() or default_name
+
+    async def ask(prompt, choices):
+        result = await ctx.elicit(prompt, response_type=choices)
+        if result.action != "accept":
+            return None
+        return result.data
+
+    event_choice = await ask(
+        "What kind of event should trigger this rule?",
+        options["event"]["options"]
+    )
+    if event_choice is None:
+        return {"message": "Rule creation cancelled at the event step."}
+
+    skip = "None (no condition)"
+    condition_choice = await ask(
+        "Which condition do you want to use?",
+        [skip] + options["condition"]["options"]
+    )
+    if condition_choice is None:
+        return {"message": "Rule creation cancelled at the condition step."}
+
+    action_choice = await ask(
+        "Which action should the rule perform?",
+        options["action"]["options"]
+    )
+    if action_choice is None:
+        return {"message": "Rule creation cancelled at the action step."}
+
+    rule = create_rule(property_name, rule_name)
+    created_rule_name = rule["rule_name"]
+
+    steps = {"rule": rule}
+    steps["event"] = add_rule_event(
+        property_name,
+        created_rule_name,
+        options["event"]["extension"],
+        None,
+        event_choice
+    )
+    if condition_choice != skip:
+        steps["condition"] = add_rule_condition(
+            property_name,
+            created_rule_name,
+            options["condition"]["extension"],
+            condition_choice
+        )
+    steps["action"] = add_rule_action(
+        property_name,
+        created_rule_name,
+        options["action"]["extension"],
+        action_choice,
+        action_settings or {}
+    )
+    return steps
+
+
+# ---------------------------------------------------------------------------
+# Step-by-step flows: each create/add tool asks the user to choose first
+# ---------------------------------------------------------------------------
+
+CUSTOM_NAME_CHOICE = "Enter a custom name..."
+
+
+async def _pick(ctx, prompt, choices):
+    """Show a dropdown; return the chosen value or None if cancelled."""
+    result = await ctx.elicit(prompt, response_type=list(choices))
+    return result.data if result.action == "accept" else None
+
+
+async def create_rule_with_suggestions(ctx, property_name, rule_name=None):
+    """Suggest rule names, let the user choose, then create the rule."""
+    if not rule_name or not rule_name.strip():
+        default_name = get_next_default_rule_name(property_name)
+        prefix = "Global | AA | "
+        choice = await _pick(
+            ctx,
+            "Choose a name for the new rule:",
+            [
+                default_name,
+                f"{prefix}Page View",
+                f"{prefix}Link Click",
+                f"{prefix}Form Submit",
+                CUSTOM_NAME_CHOICE
+            ]
+        )
+        if choice is None:
+            return {"message": "Rule creation cancelled."}
+        if choice == CUSTOM_NAME_CHOICE:
+            result = await ctx.elicit("Enter the rule name:", response_type=str)
+            if result.action != "accept" or not (result.data or "").strip():
+                return {"message": "Rule creation cancelled."}
+            choice = result.data.strip()
+        rule_name = choice
+    return create_rule(property_name, rule_name)
+
+
+async def _choose_rule(ctx, property_name, rule_name):
+    if rule_name and rule_name.strip():
+        return rule_name
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    names = [r["name"] for r in launch.get_rules(property_id) if r.get("name")]
+    if not names:
+        raise ValueError("This property has no rules yet. Create a rule first.")
+    return await _pick(ctx, "Which rule should this be added to?", names)
+
+
+async def add_rule_event_with_suggestions(
+    ctx, property_name, rule_name=None, extension_name=None,
+    category_name=None, event_name=None, settings=None
+):
+    rule_name = await _choose_rule(ctx, property_name, rule_name)
+    if rule_name is None:
+        return {"message": "Cancelled."}
+    extension_name = extension_name or DEFAULT_EVENT_EXTENSION
+    if not event_name:
+        launch = LaunchAPI()
+        property_id = launch.get_property_by_name(property_name)["id"]
+        grouped = _events_by_category(launch, property_id, extension_name)
+        if not category_name:
+            category_name = await _pick(
+                ctx, "Which category of event do you want?", list(grouped)
+            )
+            if category_name is None:
+                return {"message": "Cancelled."}
+        names = grouped.get(category_name)
+        if not names:
+            raise ValueError(f"No events found in category '{category_name}'.")
+        event_name = await _pick(
+            ctx, f"Which {category_name} event should trigger the rule?", names
+        )
+        if event_name is None:
+            return {"message": "Cancelled."}
+    return add_rule_event(
+        property_name, rule_name, extension_name, category_name, event_name, settings
+    )
+
+
+async def add_rule_condition_with_suggestions(
+    ctx, property_name, rule_name=None, extension_name=None,
+    condition_name=None, settings=None, negate=False
+):
+    rule_name = await _choose_rule(ctx, property_name, rule_name)
+    if rule_name is None:
+        return {"message": "Cancelled."}
+    extension_name = extension_name or DEFAULT_CONDITION_EXTENSION
+    if not condition_name:
+        launch = LaunchAPI()
+        property_id = launch.get_property_by_name(property_name)["id"]
+        items = launch.get_extension_components(
+            property_id, extension_name, "conditions"
+        )
+        labels = sorted({_component_label(c) for c in items if _component_label(c)})
+        condition_name = await _pick(ctx, "Which condition do you want to use?", labels)
+        if condition_name is None:
+            return {"message": "Cancelled."}
+    return add_rule_condition(
+        property_name, rule_name, extension_name, condition_name, settings, negate
+    )
+
+
+async def add_rule_action_with_suggestions(
+    ctx, property_name, rule_name=None, extension_name=None,
+    action_name=None, settings=None
+):
+    rule_name = await _choose_rule(ctx, property_name, rule_name)
+    if rule_name is None:
+        return {"message": "Cancelled."}
+    extension_name = extension_name or DEFAULT_ACTION_EXTENSION
+    if not action_name:
+        launch = LaunchAPI()
+        property_id = launch.get_property_by_name(property_name)["id"]
+        items = launch.get_extension_components(
+            property_id, extension_name, "actions"
+        )
+        labels = sorted({_component_label(a) for a in items if _component_label(a)})
+        action_name = await _pick(ctx, "Which action should the rule perform?", labels)
+        if action_name is None:
+            return {"message": "Cancelled."}
+    return add_rule_action(
+        property_name, rule_name, extension_name, action_name, settings or {}
+    )
+
+
+# ---------------------------------------------------------------------------
+# Adobe Client Data Layer: "Data Pushed" event (adobeDataLayer.push listener)
+# ---------------------------------------------------------------------------
+
+DATALAYER_EXTENSION = "gcoe-adobe-client-data-layer"
+DATALAYER_EVENT = "datalayer-push"
+
+DATALAYER_METHODS = {
+    "allData": "Any data pushed (every push, including non-event data)",
+    "allEvents": "Any event pushed (pushes that contain an 'event' key)",
+    "specificEvent": "A specific event (you give the event name / key)",
+}
+DATALAYER_SCOPES = {
+    "all": "Past and future pushes",
+    "future": "Only pushes after the rule is loaded",
+    "past": "Only pushes already in the data layer",
+}
+
+
+def datalayer_push_options():
+    """Every valid way to listen to adobeDataLayer.push (method x scope)."""
+    combos = []
+    for method, method_desc in DATALAYER_METHODS.items():
+        for scope, scope_desc in DATALAYER_SCOPES.items():
+            combos.append({
+                "method": method,
+                "scope": scope,
+                "needs_event_key": method == "specificEvent",
+                "description": f"{method_desc} - {scope_desc}"
+            })
+    return {
+        "extension": DATALAYER_EXTENSION,
+        "event": DATALAYER_EVENT,
+        "methods": DATALAYER_METHODS,
+        "scopes": DATALAYER_SCOPES,
+        "combinations": combos
+    }
+
+
+def add_datalayer_push_event(
+    property_name,
+    rule_name,
+    method,
+    scope,
+    event_key=None
+):
+    if method not in DATALAYER_METHODS:
+        raise ValueError(f"method must be one of {list(DATALAYER_METHODS)}")
+    if scope not in DATALAYER_SCOPES:
+        raise ValueError(f"scope must be one of {list(DATALAYER_SCOPES)}")
+    if method == "specificEvent" and not (event_key or "").strip():
+        raise ValueError("event_key is required when method is 'specificEvent'.")
+
+    settings = {"method": method, "scope": scope}
+    if method == "specificEvent":
+        settings["eventKey"] = event_key.strip()
+
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    rule_id = get_rule(property_name, rule_name)["id"]
+    extension = launch.get_extension_by_name(property_id, DATALAYER_EXTENSION)
+    component = find_extension_component(
+        property_name, DATALAYER_EXTENSION, "events", DATALAYER_EVENT
+    )
+
+    target = {
+        "allData": "All Data",
+        "allEvents": "All Events",
+        "specificEvent": settings.get("eventKey")
+    }[method]
+
+    return launch.add_rule_component(
+        property_id=property_id,
+        rule_id=rule_id,
+        extension_id=extension["id"],
+        delegate_descriptor_id=component["id"],
+        name=f"Data Layer - Data Pushed - {target} ({scope})",
+        settings=settings,
+        order=50
+    )
+
+
+async def add_datalayer_push_event_with_suggestions(
+    ctx, property_name, rule_name=None, method=None, scope=None, event_key=None
+):
+    rule_name = await _choose_rule(ctx, property_name, rule_name)
+    if rule_name is None:
+        return {"message": "Cancelled."}
+
+    if not method:
+        labels = {f"{k} - {v}": k for k, v in DATALAYER_METHODS.items()}
+        choice = await _pick(ctx, "Which data layer push do you want to listen to?", labels)
+        if choice is None:
+            return {"message": "Cancelled."}
+        method = labels[choice]
+
+    if method == "specificEvent" and not (event_key or "").strip():
+        result = await ctx.elicit(
+            "Enter the event name (the value of the 'event' key, e.g. page_view):",
+            response_type=str
+        )
+        if result.action != "accept" or not (result.data or "").strip():
+            return {"message": "Cancelled."}
+        event_key = result.data
+
+    if not scope:
+        labels = {f"{k} - {v}": k for k, v in DATALAYER_SCOPES.items()}
+        choice = await _pick(ctx, "Which pushes should it respond to?", labels)
+        if choice is None:
+            return {"message": "Cancelled."}
+        scope = labels[choice]
+
+    return add_datalayer_push_event(property_name, rule_name, method, scope, event_key)
+
+
+# ---------------------------------------------------------------------------
+# Libraries
+# ---------------------------------------------------------------------------
+
+def get_libraries(property_name):
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    return launch.get_libraries(property_id)
+
+
+def get_next_default_library_name(property_name):
+    prefix = "Library "
+    numbers = []
+    for lib in get_libraries(property_name):
+        name = lib.get("name") or ""
+        if name.startswith(prefix) and name[len(prefix):].strip().isdigit():
+            numbers.append(int(name[len(prefix):].strip()))
+    return f"{prefix}{max(numbers, default=0) + 1}"
+
+
+def create_library(property_name, library_name):
+    if not (library_name or "").strip():
+        raise ValueError("library_name is required.")
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    existing = {(l.get("name") or "").strip().lower() for l in launch.get_libraries(property_id)}
+    if library_name.strip().lower() in existing:
+        raise ValueError(f"A library named '{library_name.strip()}' already exists.")
+    result = launch.create_library(property_id, library_name.strip())
+    attrs = result.get("data", result).get("attributes", {})
+    return {
+        "message": f"Created library '{library_name.strip()}' in the {property_name} property.",
+        "library_id": result.get("data", result).get("id"),
+        "library_name": library_name.strip(),
+        "state": attrs.get("state")
+    }
+
+
+async def create_library_with_suggestions(ctx, property_name, library_name=None):
+    """Suggest library names, let the user choose, then create the library."""
+    if not library_name or not library_name.strip():
+        choice = await _pick(
+            ctx,
+            "Choose a name for the new library:",
+            [
+                get_next_default_library_name(property_name),
+                "Development Library",
+                "QA Library",
+                "Release Library",
+                CUSTOM_NAME_CHOICE
+            ]
+        )
+        if choice is None:
+            return {"message": "Library creation cancelled."}
+        if choice == CUSTOM_NAME_CHOICE:
+            result = await ctx.elicit("Enter the library name:", response_type=str)
+            if result.action != "accept" or not (result.data or "").strip():
+                return {"message": "Library creation cancelled."}
+            choice = result.data.strip()
+        library_name = choice
+    return create_library(property_name, library_name)
+
+
+def add_rule_to_library(property_name, library_name, rule_name):
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    library = next(
+        (l for l in launch.get_libraries(property_id)
+         if (l.get("name") or "").strip().lower() == library_name.strip().lower()),
+        None
+    )
+    if not library:
+        raise ValueError(f"Library '{library_name}' not found.")
+    rule = launch.get_rule_by_name(property_id, rule_name)
+    launch.add_rules_to_library(library["id"], [rule["id"]])
+    return {
+        "message": f"Added rule '{rule_name}' to library '{library_name}'.",
+        "library_rules": [r["name"] for r in launch.get_library_rules(library["id"])]
+    }
+
+
+async def add_rule_to_library_with_suggestions(
+    ctx, property_name, library_name=None, rule_name=None
+):
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    if not library_name:
+        names = [l["name"] for l in launch.get_libraries(property_id) if l.get("name")]
+        library_name = await _pick(ctx, "Which library should the rule be added to?", names)
+        if library_name is None:
+            return {"message": "Cancelled."}
+    rule_name = await _choose_rule(ctx, property_name, rule_name)
+    if rule_name is None:
+        return {"message": "Cancelled."}
+    return add_rule_to_library(property_name, library_name, rule_name)
+
+
+def build_library(property_name, library_name):
+    """Add the extensions used by the library's rules, then build it."""
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+    library = launch.get_library_by_name(property_id, library_name)
+    library_rules = launch.get_library_rules(library["id"])
+    if library_rules:
+        # Swap each rule for its latest revision so new components are built.
+        latest_ids = [
+            launch.get_rule_by_name(property_id, r["name"])["id"]
+            for r in library_rules
+        ]
+        launch.remove_rules_from_library(
+            library["id"], [r["id"] for r in library_rules]
+        )
+        response = launch.add_rules_to_library(library["id"], latest_ids)
+        if isinstance(response, dict) and response.get("errors"):
+            raise RuntimeError(f"Could not refresh rules: {response['errors']}")
+        library_rules = launch.get_library_rules(library["id"])
+    extension_names = set()
+    for rule in library_rules:
+        for comp in launch.get_rule_components(rule["id"]):
+            descriptor = comp.get("delegate_descriptor_id") or ""
+            if "::" in descriptor:
+                extension_names.add(descriptor.split("::")[0])
+    already_in_library = launch.get_library_extension_names(library["id"])
+    extension_ids = {
+        launch.get_extension_by_name(property_id, name)["id"]
+        for name in extension_names
+        if name.lower() not in already_in_library
+    }
+    if extension_ids:
+        response = launch.add_extensions_to_library(library["id"], sorted(extension_ids))
+        if isinstance(response, dict) and response.get("errors"):
+            raise RuntimeError(f"Could not add extensions: {response['errors']}")
+    result = launch.build_library(library["id"])
+    result["library"] = library_name
+    return result
