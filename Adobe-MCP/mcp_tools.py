@@ -664,7 +664,8 @@ def add_rule_action(
     rule_name,
     extension_name,
     action_name,
-    settings
+    settings,
+    component_name=None
 ):
 
     launch = LaunchAPI()
@@ -691,7 +692,7 @@ def add_rule_action(
         rule_id=rule_info["id"],
         extension_id=extension["id"],
         delegate_descriptor_id=action["id"],
-        name=(
+        name=component_name or (
             f"{extension.get('display_name') or extension_name} - "
             f"{action.get('displayName') or action_name}"
         ),
@@ -1081,26 +1082,149 @@ async def add_rule_condition_with_suggestions(
     )
 
 
+async def _ask_text(ctx, prompt, default=""):
+    """Free-text prompt pre-filled with a default. None if cancelled."""
+    from pydantic import Field, create_model
+    Form = create_model("TextForm", value=(str, Field(default=default, title="Value")))
+    result = await ctx.elicit(prompt, response_type=Form)
+    return result.data.value.strip() if result.action == "accept" else None
+
+
+def _extensions_with_actions(launch, property_id):
+    options = {}
+    for ext in launch.get_extensions(property_id):
+        if launch.get_extension_components(property_id, ext["name"], "actions"):
+            options[ext.get("display_name") or ext["name"]] = ext["name"]
+    return options
+
+
 async def add_rule_action_with_suggestions(
     ctx, property_name, rule_name=None, extension_name=None,
-    action_name=None, settings=None
+    action_name=None, settings=None, component_name=None
 ):
+    """Extension -> action type -> settings -> component name, all chosen by the user."""
     rule_name = await _choose_rule(ctx, property_name, rule_name)
     if rule_name is None:
         return {"message": "Cancelled."}
-    extension_name = extension_name or DEFAULT_ACTION_EXTENSION
-    if not action_name:
-        launch = LaunchAPI()
-        property_id = launch.get_property_by_name(property_name)["id"]
-        items = launch.get_extension_components(
-            property_id, extension_name, "actions"
-        )
-        labels = sorted({_component_label(a) for a in items if _component_label(a)})
-        action_name = await _pick(ctx, "Which action should the rule perform?", labels)
-        if action_name is None:
+
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+
+    if not extension_name:
+        options = _extensions_with_actions(launch, property_id)
+        label = await _pick(ctx, "Which extension should the action come from?", list(options))
+        if label is None:
             return {"message": "Cancelled."}
+        extension_name = options[label]
+
+    extension = launch.get_extension_by_name(property_id, extension_name)
+    ext_label = extension.get("display_name") or extension_name
+
+    actions = launch.get_extension_components(property_id, extension_name, "actions") or []
+    if not action_name:
+        labels = {_component_label(a): a for a in actions if _component_label(a)}
+        label = await _pick(ctx, "Which action should the rule perform?", sorted(labels))
+        if label is None:
+            return {"message": "Cancelled."}
+        action = labels[label]
+        action_name = action.get("name") or label
+    else:
+        action = find_extension_component(property_name, extension_name, "actions", action_name)
+    action_label = _component_label(action) or action_name
+
+    # Settings: only prompt when the caller did not supply them.
+    if settings is None:
+        settings = {}
+        schema = action.get("schema") or {}
+        props = dict(schema.get("properties", {}))
+        required = list(schema.get("required", []))
+
+        # Schemas with variants (oneOf), e.g. Custom Code: javascript | html.
+        branches = schema.get("oneOf") or []
+        if branches:
+            variants = {}
+            for branch in branches:
+                for key, spec in branch.get("properties", {}).items():
+                    values = spec.get("enum") or []
+                    if len(values) == 1 and key in branch.get("required", []):
+                        variants[values[0]] = (key, branch)
+            if variants:
+                chosen = await _pick(ctx, "Which type?", list(variants))
+                if chosen is None:
+                    return {"message": "Cancelled."}
+                key, branch = variants[chosen]
+                settings[key] = chosen
+                props.update(branch.get("properties", {}))
+                required = [r for r in branch.get("required", []) if r != key]
+
+        if "instanceName" in props:
+            try:
+                instances = json.loads(extension.get("settings") or "{}").get("instances", [])
+            except ValueError:
+                instances = []
+            names = [i["name"] for i in instances if i.get("name")]
+            if len(names) > 1:
+                settings["instanceName"] = await _pick(
+                    ctx, "Which Web SDK instance?", names
+                )
+                if settings["instanceName"] is None:
+                    return {"message": "Cancelled."}
+            elif names:
+                settings["instanceName"] = names[0]
+
+        if "xdm" in props:
+            elements = sorted(
+                d["name"] for d in launch.get_data_elements(property_id) if d.get("name")
+            )
+            none = "None (no XDM)"
+            choice = await _pick(
+                ctx, "Which data element holds the XDM object to send?", [none] + elements
+            )
+            if choice is None:
+                return {"message": "Cancelled."}
+            if choice != none:
+                settings["xdm"] = f"%{choice}%"
+
+        if "type" in props and props["type"].get("type") == "string":
+            event_type = await _ask_text(
+                ctx,
+                "Event type (e.g. web.webinteraction.linkClicks) - leave empty to skip:"
+            )
+            if event_type is None:
+                return {"message": "Cancelled."}
+            if event_type:
+                settings["type"] = event_type
+
+        for key in required:
+            if key in settings:
+                continue
+            if props.get(key, {}).get("type") == "string":
+                value = await _ask_text(ctx, f"Value for required setting '{key}':")
+                if not value:
+                    return {"message": "Cancelled."}
+                settings[key] = value
+            elif props.get(key, {}).get("type") == "boolean":
+                choice = await _pick(ctx, f"Value for '{key}'?", ["true", "false"])
+                if choice is None:
+                    return {"message": "Cancelled."}
+                settings[key] = choice == "true"
+            else:
+                raise ValueError(
+                    f"Action '{action_label}' needs setting '{key}', which can't be "
+                    "asked interactively. Pass it in the 'settings' argument."
+                )
+
+    if not component_name:
+        default_name = f"{ext_label} - {action_label}"
+        component_name = await _ask_text(
+            ctx, "Name for this action (edit or keep the default):", default_name
+        )
+        if component_name is None:
+            return {"message": "Cancelled."}
+        component_name = component_name or default_name
+
     return add_rule_action(
-        property_name, rule_name, extension_name, action_name, settings or {}
+        property_name, rule_name, extension_name, action_name, settings, component_name
     )
 
 

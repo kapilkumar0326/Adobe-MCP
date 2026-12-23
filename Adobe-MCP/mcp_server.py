@@ -280,7 +280,7 @@ async def add_rule_condition_tool(
 
 @mcp.tool(
     name="add_rule_action",
-    description="Add an action to a rule. If action_name (or rule_name) is omitted, shows the user a dropdown of available actions (e.g. Web SDK Send event) and adds the one they choose."
+    description="Add an action to a rule. Asks the user to choose the extension, then the action type, then its settings (e.g. XDM data element and event type for Web SDK Send event), then the component name (default '<Extension> - <Action>'). Any value passed in skips its prompt."
 )
 async def add_rule_action_tool(
     ctx: Context,
@@ -288,10 +288,11 @@ async def add_rule_action_tool(
     rule_name: str | None = None,
     extension_name: str | None = None,
     action_name: str | None = None,
-    settings: dict | None = None
+    settings: dict | None = None,
+    component_name: str | None = None
 ):
     return await add_rule_action_with_suggestions(
-        ctx, property_name, rule_name, extension_name, action_name, settings
+        ctx, property_name, rule_name, extension_name, action_name, settings, component_name
     )
 
 
