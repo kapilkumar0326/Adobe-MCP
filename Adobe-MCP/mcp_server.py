@@ -271,10 +271,11 @@ async def add_rule_condition_tool(
     extension_name: str | None = None,
     condition_name: str | None = None,
     settings: dict | None = None,
-    negate: bool = False
+    negate: bool = False,
+    component_name: str | None = None
 ):
     return await add_rule_condition_with_suggestions(
-        ctx, property_name, rule_name, extension_name, condition_name, settings, negate
+        ctx, property_name, rule_name, extension_name, condition_name, settings, negate, component_name
     )
 
 

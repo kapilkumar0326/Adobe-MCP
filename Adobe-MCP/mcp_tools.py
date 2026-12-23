@@ -626,7 +626,8 @@ def add_rule_condition(
     extension_name,
     condition_name,
     settings=None,
-    negate=False
+    negate=False,
+    component_name=None
 ):
 
     launch = LaunchAPI()
@@ -653,7 +654,7 @@ def add_rule_condition(
         rule_id=rule_info["id"],
         extension_id=extension["id"],
         delegate_descriptor_id=condition["id"],
-        name=condition_name,
+        name=component_name or condition_name,
         settings=settings or {},
         order=100,
         negate=negate
@@ -1061,24 +1062,57 @@ async def add_rule_event_with_suggestions(
 
 async def add_rule_condition_with_suggestions(
     ctx, property_name, rule_name=None, extension_name=None,
-    condition_name=None, settings=None, negate=False
+    condition_name=None, settings=None, negate=False, component_name=None
 ):
+    """Extension -> condition type -> settings -> component name, chosen by the user."""
     rule_name = await _choose_rule(ctx, property_name, rule_name)
     if rule_name is None:
         return {"message": "Cancelled."}
-    extension_name = extension_name or DEFAULT_CONDITION_EXTENSION
-    if not condition_name:
-        launch = LaunchAPI()
-        property_id = launch.get_property_by_name(property_name)["id"]
-        items = launch.get_extension_components(
-            property_id, extension_name, "conditions"
-        )
-        labels = sorted({_component_label(c) for c in items if _component_label(c)})
-        condition_name = await _pick(ctx, "Which condition do you want to use?", labels)
-        if condition_name is None:
+
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+
+    if not extension_name:
+        options = {}
+        for ext in launch.get_extensions(property_id):
+            if launch.get_extension_components(property_id, ext["name"], "conditions"):
+                options[ext.get("display_name") or ext["name"]] = ext["name"]
+        label = await _pick(ctx, "Which extension should the condition come from?", list(options))
+        if label is None:
             return {"message": "Cancelled."}
+        extension_name = options[label]
+
+    extension = launch.get_extension_by_name(property_id, extension_name)
+    ext_label = extension.get("display_name") or extension_name
+    items = launch.get_extension_components(property_id, extension_name, "conditions") or []
+
+    if not condition_name:
+        labels = {_component_label(c): c for c in items if _component_label(c)}
+        label = await _pick(ctx, "Which condition do you want to use?", sorted(labels))
+        if label is None:
+            return {"message": "Cancelled."}
+        condition = labels[label]
+        condition_name = condition.get("name") or label
+    else:
+        condition = find_extension_component(property_name, extension_name, "conditions", condition_name)
+    condition_label = _component_label(condition) or condition_name
+
+    if settings is None:
+        settings = await _collect_settings(ctx, launch, property_id, extension, condition)
+        if settings is None:
+            return {"message": "Cancelled."}
+
+    if not component_name:
+        default_name = f"{ext_label} - {condition_label}"
+        component_name = await _ask_text(
+            ctx, "Name for this condition (edit or keep the default):", default_name
+        )
+        if component_name is None:
+            return {"message": "Cancelled."}
+        component_name = component_name or default_name
+
     return add_rule_condition(
-        property_name, rule_name, extension_name, condition_name, settings, negate
+        property_name, rule_name, extension_name, condition_name, settings, negate, component_name
     )
 
 
@@ -1088,6 +1122,105 @@ async def _ask_text(ctx, prompt, default=""):
     Form = create_model("TextForm", value=(str, Field(default=default, title="Value")))
     result = await ctx.elicit(prompt, response_type=Form)
     return result.data.value.strip() if result.action == "accept" else None
+
+
+async def _collect_settings(ctx, launch, property_id, extension, component):
+    """Prompt for a component's settings from its JSON schema. None if cancelled."""
+    extension_name = extension.get("name")
+    component_label = _component_label(component) or component.get("name")
+    settings = {}
+    settings = {}
+    schema = component.get("schema") or {}
+    props = dict(schema.get("properties", {}))
+    required = list(schema.get("required", []))
+
+    # Schemas with variants (oneOf), e.g. Custom Code: javascript | html.
+    branches = schema.get("oneOf") or []
+    if branches:
+        variants = {}
+        for branch in branches:
+            for key, spec in branch.get("properties", {}).items():
+                values = spec.get("enum") or []
+                if len(values) == 1 and key in branch.get("required", []):
+                    variants[values[0]] = (key, branch)
+        if variants:
+            chosen = await _pick(ctx, "Which type?", list(variants))
+            if chosen is None:
+                return None
+            key, branch = variants[chosen]
+            settings[key] = chosen
+            props.update(branch.get("properties", {}))
+            required = [r for r in branch.get("required", []) if r != key]
+
+    if "instanceName" in props:
+        try:
+            instances = json.loads(extension.get("settings") or "{}").get("instances", [])
+        except ValueError:
+            instances = []
+        names = [i["name"] for i in instances if i.get("name")]
+        if len(names) > 1:
+            settings["instanceName"] = await _pick(
+                ctx, "Which Web SDK instance?", names
+            )
+            if settings["instanceName"] is None:
+                return None
+        elif names:
+            settings["instanceName"] = names[0]
+
+    if "xdm" in props:
+        elements = sorted(
+            d["name"] for d in launch.get_data_elements(property_id) if d.get("name")
+        )
+        none = "None (no XDM)"
+        choice = await _pick(
+            ctx, "Which data element holds the XDM object to send?", [none] + elements
+        )
+        if choice is None:
+            return None
+        if choice != none:
+            settings["xdm"] = f"%{choice}%"
+
+    if "type" in props and props["type"].get("type") == "string":
+        event_type = await _ask_text(
+            ctx,
+            "Event type (e.g. web.webinteraction.linkClicks) - leave empty to skip:"
+        )
+        if event_type is None:
+            return None
+        if event_type:
+            settings["type"] = event_type
+
+    for key in required:
+        if key in settings:
+            continue
+        if props.get(key, {}).get("enum"):
+            choice = await _pick(ctx, f"Value for '{key}'?", props[key]["enum"])
+            if choice is None:
+                return None
+            settings[key] = choice
+        elif props.get(key, {}).get("type") == "string":
+            value = await _ask_text(ctx, f"Value for required setting '{key}':")
+            if not value:
+                return None
+            settings[key] = value
+        elif props.get(key, {}).get("type") == "boolean":
+            choice = await _pick(ctx, f"Value for '{key}'?", ["true", "false"])
+            if choice is None:
+                return None
+            settings[key] = choice == "true"
+        else:
+            hint = json.dumps(props.get(key, {}))[:300]
+            raw = await _ask_text(
+                ctx,
+                f"Enter JSON for required setting '{key}' (schema: {hint}):"
+            )
+            if not raw:
+                return None
+            try:
+                settings[key] = json.loads(raw)
+            except ValueError:
+                raise ValueError(f"Setting '{key}' must be valid JSON, got: {raw}")
+    return settings
 
 
 def _extensions_with_actions(launch, property_id):
@@ -1132,87 +1265,10 @@ async def add_rule_action_with_suggestions(
         action = find_extension_component(property_name, extension_name, "actions", action_name)
     action_label = _component_label(action) or action_name
 
-    # Settings: only prompt when the caller did not supply them.
     if settings is None:
-        settings = {}
-        schema = action.get("schema") or {}
-        props = dict(schema.get("properties", {}))
-        required = list(schema.get("required", []))
-
-        # Schemas with variants (oneOf), e.g. Custom Code: javascript | html.
-        branches = schema.get("oneOf") or []
-        if branches:
-            variants = {}
-            for branch in branches:
-                for key, spec in branch.get("properties", {}).items():
-                    values = spec.get("enum") or []
-                    if len(values) == 1 and key in branch.get("required", []):
-                        variants[values[0]] = (key, branch)
-            if variants:
-                chosen = await _pick(ctx, "Which type?", list(variants))
-                if chosen is None:
-                    return {"message": "Cancelled."}
-                key, branch = variants[chosen]
-                settings[key] = chosen
-                props.update(branch.get("properties", {}))
-                required = [r for r in branch.get("required", []) if r != key]
-
-        if "instanceName" in props:
-            try:
-                instances = json.loads(extension.get("settings") or "{}").get("instances", [])
-            except ValueError:
-                instances = []
-            names = [i["name"] for i in instances if i.get("name")]
-            if len(names) > 1:
-                settings["instanceName"] = await _pick(
-                    ctx, "Which Web SDK instance?", names
-                )
-                if settings["instanceName"] is None:
-                    return {"message": "Cancelled."}
-            elif names:
-                settings["instanceName"] = names[0]
-
-        if "xdm" in props:
-            elements = sorted(
-                d["name"] for d in launch.get_data_elements(property_id) if d.get("name")
-            )
-            none = "None (no XDM)"
-            choice = await _pick(
-                ctx, "Which data element holds the XDM object to send?", [none] + elements
-            )
-            if choice is None:
-                return {"message": "Cancelled."}
-            if choice != none:
-                settings["xdm"] = f"%{choice}%"
-
-        if "type" in props and props["type"].get("type") == "string":
-            event_type = await _ask_text(
-                ctx,
-                "Event type (e.g. web.webinteraction.linkClicks) - leave empty to skip:"
-            )
-            if event_type is None:
-                return {"message": "Cancelled."}
-            if event_type:
-                settings["type"] = event_type
-
-        for key in required:
-            if key in settings:
-                continue
-            if props.get(key, {}).get("type") == "string":
-                value = await _ask_text(ctx, f"Value for required setting '{key}':")
-                if not value:
-                    return {"message": "Cancelled."}
-                settings[key] = value
-            elif props.get(key, {}).get("type") == "boolean":
-                choice = await _pick(ctx, f"Value for '{key}'?", ["true", "false"])
-                if choice is None:
-                    return {"message": "Cancelled."}
-                settings[key] = choice == "true"
-            else:
-                raise ValueError(
-                    f"Action '{action_label}' needs setting '{key}', which can't be "
-                    "asked interactively. Pass it in the 'settings' argument."
-                )
+        settings = await _collect_settings(ctx, launch, property_id, extension, action)
+        if settings is None:
+            return {"message": "Cancelled."}
 
     if not component_name:
         default_name = f"{ext_label} - {action_label}"
