@@ -109,7 +109,15 @@ class LaunchAPI:
             if (event.get("category") or "").lower() == category.lower()
         ]
 
+    _property_cache = {}
+
     def get_property_by_name(self, property_name):
+        key = " ".join(property_name.split()).lower()
+        if key not in LaunchAPI._property_cache:
+            LaunchAPI._property_cache[key] = self._find_property_by_name(property_name)
+        return LaunchAPI._property_cache[key]
+
+    def _find_property_by_name(self, property_name):
         company = self.client.get(
             "https://reactor.adobe.io/companies"
         )
@@ -118,21 +126,23 @@ class LaunchAPI:
             f"https://reactor.adobe.io/"
             f"companies/{company_id}/properties"
         )
+        wanted = " ".join(property_name.split()).lower()
+        found = None
         while url:
             response = self.client.get(url)
             for prop in response.get("data", []):
                 attributes = prop.get("attributes", {})
-                if (
-                    " ".join(attributes.get("name", "").split()).lower()
-                    == " ".join(property_name.split()).lower()
-                ):
-                    return {
-                        "id": prop["id"],
-                        "name": attributes.get("name"),
-                        "platform": attributes.get("platform"),
-                        "development": attributes.get("development"),
-                        "domains": attributes.get("domains")
-                    }
+                info = {
+                    "id": prop["id"],
+                    "name": attributes.get("name"),
+                    "platform": attributes.get("platform"),
+                    "development": attributes.get("development"),
+                    "domains": attributes.get("domains")
+                }
+                key = " ".join((attributes.get("name") or "").split()).lower()
+                LaunchAPI._property_cache.setdefault(key, info)
+                if key == wanted:
+                    return info
             url = response.get("links", {}).get("next")
         raise Exception(
             f"Property '{property_name}' not found."

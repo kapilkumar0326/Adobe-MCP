@@ -930,8 +930,34 @@ CUSTOM_NAME_CHOICE = "Enter a custom name..."
 
 async def _pick(ctx, prompt, choices):
     """Show a dropdown; return the chosen value or None if cancelled."""
-    result = await ctx.elicit(prompt, response_type=list(choices))
+    choices = list(choices)
+    if len(choices) == 1:  # nothing to choose between
+        return choices[0]
+    result = await ctx.elicit(prompt, response_type=choices)
     return result.data if result.action == "accept" else None
+
+
+async def _pick_name(ctx, prompt, suggestions):
+    """One form: choose a suggested name OR type a custom one. None if cancelled."""
+    from typing import Literal
+    from pydantic import Field, create_model
+
+    Form = create_model(
+        "NameForm",
+        suggestion=(
+            Literal[tuple(suggestions)],
+            Field(default=suggestions[0], title="Suggested name")
+        ),
+        custom_name=(
+            str,
+            Field(default="", title="Custom name (optional - overrides the suggestion)")
+        ),
+    )
+    result = await ctx.elicit(prompt, response_type=Form)
+    if result.action != "accept":
+        return None
+    custom = (result.data.custom_name or "").strip()
+    return custom or result.data.suggestion
 
 
 async def create_rule_with_suggestions(ctx, property_name, rule_name=None):
@@ -939,25 +965,18 @@ async def create_rule_with_suggestions(ctx, property_name, rule_name=None):
     if not rule_name or not rule_name.strip():
         default_name = get_next_default_rule_name(property_name)
         prefix = "Global | AA | "
-        choice = await _pick(
+        rule_name = await _pick_name(
             ctx,
-            "Choose a name for the new rule:",
+            "Choose a name for the new rule (or type your own):",
             [
                 default_name,
                 f"{prefix}Page View",
                 f"{prefix}Link Click",
                 f"{prefix}Form Submit",
-                CUSTOM_NAME_CHOICE
             ]
         )
-        if choice is None:
+        if rule_name is None:
             return {"message": "Rule creation cancelled."}
-        if choice == CUSTOM_NAME_CHOICE:
-            result = await ctx.elicit("Enter the rule name:", response_type=str)
-            if result.action != "accept" or not (result.data or "").strip():
-                return {"message": "Rule creation cancelled."}
-            choice = result.data.strip()
-        rule_name = choice
     return create_rule(property_name, rule_name)
 
 
@@ -972,6 +991,21 @@ async def _choose_rule(ctx, property_name, rule_name):
     return await _pick(ctx, "Which rule should this be added to?", names)
 
 
+def _is_datalayer_extension(launch, property_id, extension_name):
+    events = launch.get_extension_components(property_id, extension_name, "events") or []
+    return any((e.get("name") or "") == DATALAYER_EVENT for e in events)
+
+
+def _extensions_with_events(launch, property_id):
+    """{label: extension_name} for every installed extension that has events."""
+    options = {}
+    for ext in launch.get_extensions(property_id):
+        if launch.get_extension_components(property_id, ext["name"], "events"):
+            label = ext.get("display_name") or ext["name"]
+            options[label] = ext["name"]
+    return options
+
+
 async def add_rule_event_with_suggestions(
     ctx, property_name, rule_name=None, extension_name=None,
     category_name=None, event_name=None, settings=None
@@ -979,22 +1013,43 @@ async def add_rule_event_with_suggestions(
     rule_name = await _choose_rule(ctx, property_name, rule_name)
     if rule_name is None:
         return {"message": "Cancelled."}
-    extension_name = extension_name or DEFAULT_EVENT_EXTENSION
+
+    launch = LaunchAPI()
+    property_id = launch.get_property_by_name(property_name)["id"]
+
+    if not extension_name:
+        options = _extensions_with_events(launch, property_id)
+        label = await _pick(
+            ctx, "Which extension should the event come from?", list(options)
+        )
+        if label is None:
+            return {"message": "Cancelled."}
+        extension_name = options[label]
+
+    # Adobe Client Data Layer has its own settings (method / scope / event key).
+    if not event_name and _is_datalayer_extension(launch, property_id, extension_name):
+        return await add_datalayer_push_event_with_suggestions(
+            ctx, property_name, rule_name, extension_name=extension_name
+        )
+
     if not event_name:
-        launch = LaunchAPI()
-        property_id = launch.get_property_by_name(property_name)["id"]
         grouped = _events_by_category(launch, property_id, extension_name)
-        if not category_name:
+        if not grouped:
+            raise ValueError(f"Extension '{extension_name}' has no events.")
+        if not category_name and len(grouped) > 1:
             category_name = await _pick(
                 ctx, "Which category of event do you want?", list(grouped)
             )
             if category_name is None:
                 return {"message": "Cancelled."}
-        names = grouped.get(category_name)
+        names = (
+            grouped.get(category_name) if category_name
+            else [n for v in grouped.values() for n in v]
+        )
         if not names:
             raise ValueError(f"No events found in category '{category_name}'.")
         event_name = await _pick(
-            ctx, f"Which {category_name} event should trigger the rule?", names
+            ctx, "Which event should trigger the rule?", names
         )
         if event_name is None:
             return {"message": "Cancelled."}
@@ -1057,9 +1112,9 @@ DATALAYER_EXTENSION = "gcoe-adobe-client-data-layer"
 DATALAYER_EVENT = "datalayer-push"
 
 DATALAYER_METHODS = {
-    "allData": "Any data pushed (every push, including non-event data)",
-    "allEvents": "Any event pushed (pushes that contain an 'event' key)",
-    "specificEvent": "A specific event (you give the event name / key)",
+    "allData": "All Data Changes (every push, including non-event data)",
+    "allEvents": "All Events (pushes that contain an 'event' key)",
+    "specificEvent": "Specific Event (you give the Event / Key to register for)",
 }
 DATALAYER_SCOPES = {
     "all": "Past and future pushes",
@@ -1093,8 +1148,10 @@ def add_datalayer_push_event(
     rule_name,
     method,
     scope,
-    event_key=None
+    event_key=None,
+    extension_name=None
 ):
+    extension_name = extension_name or DATALAYER_EXTENSION
     if method not in DATALAYER_METHODS:
         raise ValueError(f"method must be one of {list(DATALAYER_METHODS)}")
     if scope not in DATALAYER_SCOPES:
@@ -1109,9 +1166,9 @@ def add_datalayer_push_event(
     launch = LaunchAPI()
     property_id = launch.get_property_by_name(property_name)["id"]
     rule_id = get_rule(property_name, rule_name)["id"]
-    extension = launch.get_extension_by_name(property_id, DATALAYER_EXTENSION)
+    extension = launch.get_extension_by_name(property_id, extension_name)
     component = find_extension_component(
-        property_name, DATALAYER_EXTENSION, "events", DATALAYER_EVENT
+        property_name, extension_name, "events", DATALAYER_EVENT
     )
 
     target = {
@@ -1132,7 +1189,8 @@ def add_datalayer_push_event(
 
 
 async def add_datalayer_push_event_with_suggestions(
-    ctx, property_name, rule_name=None, method=None, scope=None, event_key=None
+    ctx, property_name, rule_name=None, method=None, scope=None, event_key=None,
+    extension_name=None
 ):
     rule_name = await _choose_rule(ctx, property_name, rule_name)
     if rule_name is None:
@@ -1161,7 +1219,9 @@ async def add_datalayer_push_event_with_suggestions(
             return {"message": "Cancelled."}
         scope = labels[choice]
 
-    return add_datalayer_push_event(property_name, rule_name, method, scope, event_key)
+    return add_datalayer_push_event(
+        property_name, rule_name, method, scope, event_key, extension_name
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1205,25 +1265,18 @@ def create_library(property_name, library_name):
 async def create_library_with_suggestions(ctx, property_name, library_name=None):
     """Suggest library names, let the user choose, then create the library."""
     if not library_name or not library_name.strip():
-        choice = await _pick(
+        library_name = await _pick_name(
             ctx,
-            "Choose a name for the new library:",
+            "Choose a name for the new library (or type your own):",
             [
                 get_next_default_library_name(property_name),
                 "Development Library",
                 "QA Library",
                 "Release Library",
-                CUSTOM_NAME_CHOICE
             ]
         )
-        if choice is None:
+        if library_name is None:
             return {"message": "Library creation cancelled."}
-        if choice == CUSTOM_NAME_CHOICE:
-            result = await ctx.elicit("Enter the library name:", response_type=str)
-            if result.action != "accept" or not (result.data or "").strip():
-                return {"message": "Library creation cancelled."}
-            choice = result.data.strip()
-        library_name = choice
     return create_library(property_name, library_name)
 
 
